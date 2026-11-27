@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <linux/input-event-codes.h>
@@ -34,6 +35,10 @@ namespace {
   }
 
   constexpr float kWorkspaceGap = Style::spaceXs;
+  constexpr float kWorkspaceGridGap = Style::spaceXs * 0.5F;
+  // Reported grid positions are trusted only while the grid they span is at most this many times
+  // larger than the number of workspaces; sparser ones fall back to list order.
+  constexpr int kMaxGridSparseness = 4;
   constexpr float kWorkspacePillDefaultHeight = Style::baseGlyphSize;
   constexpr float kWorkspaceAnimDurationMs = static_cast<float>(Style::animNormal);
 
@@ -78,9 +83,10 @@ WorkspacesWidget::WorkspacesWidget(
       m_monitors(std::move(options.monitors)), m_separator(std::move(options.separator)),
       m_pillScale(options.pillScale), m_activePillSize(std::clamp(options.activePillSize, 0.25F, 8.0F)),
       m_inactivePillSize(std::clamp(options.inactivePillSize, 0.25F, 8.0F)), m_style(options.style),
-      m_focusedOutputOnly(options.focusedOutputOnly), m_changeColorOnHover(options.changeColorOnHover),
-      m_focusedColor(options.focusedColor), m_occupiedColor(options.occupiedColor), m_emptyColor(options.emptyColor),
-      m_urgentColor(options.urgentColor), m_separatorColor(options.separatorColor) {
+      m_focusedOutputOnly(options.focusedOutputOnly), m_grid(options.grid),
+      m_changeColorOnHover(options.changeColorOnHover), m_focusedColor(options.focusedColor),
+      m_occupiedColor(options.occupiedColor), m_emptyColor(options.emptyColor), m_urgentColor(options.urgentColor),
+      m_separatorColor(options.separatorColor) {
   buildDesktopIconIndex();
 }
 
@@ -121,9 +127,20 @@ void WorkspacesWidget::create() {
   }
 }
 
+void WorkspacesWidget::setCapsuleCross(float cross) noexcept {
+  if (std::fabs(cross - m_capsuleCross) < 0.5F) {
+    return;
+  }
+  m_capsuleCross = cross;
+  if (m_grid) {
+    m_rebuildPending = true;
+  }
+}
+
 void WorkspacesWidget::doLayout(Renderer& renderer, float containerWidth, float containerHeight) {
   const bool wasVertical = m_isVertical;
   m_isVertical = containerHeight > containerWidth;
+  m_barCross = m_isVertical ? containerWidth : containerHeight;
   if (wasVertical != m_isVertical) {
     m_rebuildPending = true;
     m_rebuildSnapshot.clear();
@@ -348,7 +365,8 @@ void WorkspacesWidget::doUpdate(Renderer& renderer) {
 
 void WorkspacesWidget::rebuild(Renderer& renderer) {
   uiAssertNotRendering("WorkspacesWidget::rebuild");
-  const bool animateFromSnapshot = !isMinimal() && !m_rebuildSnapshot.empty();
+  // Grid cells don't move, so the grid rebuilds in place rather than animating from a snapshot.
+  const bool animateFromSnapshot = !isMinimal() && !isGrid() && !m_rebuildSnapshot.empty();
   cancelAnimation();
   if (m_animations != nullptr) {
     m_animations->cancelForOwner(&m_hoverProgress);
@@ -563,7 +581,7 @@ void WorkspacesWidget::rebuild(Renderer& renderer) {
 
     const bool hasSnapshot = entry.snapshot != nullptr;
     Item item{};
-    if (!m_separator.empty()) {
+    if (!m_separator.empty() && !isGrid()) {
       item.separator = static_cast<Label*>(m_container->addChild(
           ui::label({
               .text = m_separator,
@@ -722,6 +740,10 @@ void WorkspacesWidget::rebuild(Renderer& renderer) {
     m_items.push_back(item);
   }
 
+  if (isGrid()) {
+    layoutGrid(pillHeight);
+  }
+
   // Size the container after targets are known.
   computeTargets();
   for (auto& it : m_items) {
@@ -748,7 +770,9 @@ void WorkspacesWidget::rebuild(Renderer& renderer) {
       total = std::max(total, item.currentX + item.currentWidth);
     }
   }
-  if (total <= 0.0F) {
+  if (isGrid()) {
+    m_container->setFrameSize(gridExtentWidth(), gridExtentHeight());
+  } else if (total <= 0.0F) {
     if (m_isVertical) {
       m_container->setFrameSize(m_crossSize, 0.0F);
     } else {
@@ -788,7 +812,7 @@ void WorkspacesWidget::computeTargets() {
   for (auto& it : m_items) {
     const bool hidden = isWorkspaceHidden(it.workspace);
     const float w = (it.exiting || hidden) ? 0.0F : (it.workspace.active ? it.activeWidth : it.inactiveWidth);
-    it.targetX = cursor;
+    it.targetX = isGrid() ? static_cast<float>(it.gridCell.column) * gridStride() : cursor;
     it.targetWidth = w;
     it.targetOpacity = (it.exiting || hidden) ? 0.0F : 1.0F;
     it.active = it.workspace.active;
@@ -799,6 +823,12 @@ void WorkspacesWidget::computeTargets() {
 }
 
 void WorkspacesWidget::updateItemFlowPositions() {
+  if (isGrid()) {
+    for (auto& item : m_items) {
+      item.currentX = static_cast<float>(item.gridCell.column) * gridStride();
+    }
+    return;
+  }
   // A gap precedes an item only in proportion to how visible both it and the items before it are, so
   // gaps grow and collapse with the pills they separate. precedingProgress is the accumulated (clamped)
   // visibility of earlier items: it keeps the first visible pill from getting a leading gap.
@@ -836,8 +866,8 @@ void WorkspacesWidget::updateContainerSize() {
     }
     total = std::max(total, targetTotal);
   }
-  const float nextWidth = m_isVertical ? m_crossSize : total;
-  const float nextHeight = m_isVertical ? total : m_crossSize;
+  const float nextWidth = isGrid() ? gridExtentWidth() : m_isVertical ? m_crossSize : total;
+  const float nextHeight = isGrid() ? gridExtentHeight() : m_isVertical ? total : m_crossSize;
   const bool sizeChanged = m_container->width() != nextWidth || m_container->height() != nextHeight;
   m_container->setFrameSize(nextWidth, nextHeight);
   if (Node* bounds = layoutBoundsNode(); sizeChanged && bounds != nullptr) {
@@ -933,6 +963,11 @@ void WorkspacesWidget::recalculateItemMetrics(
       item.inactiveWidth = std::max(minWidth, textBasedWidth);
       item.activeWidth = std::max(minActiveWidth, textBasedWidth);
     }
+  }
+
+  if (isGrid()) {
+    item.inactiveWidth = m_gridCellSize;
+    item.activeWidth = m_gridCellSize;
   }
 
   ensureItemLabel(renderer, item, workspace);
@@ -1097,7 +1132,7 @@ void WorkspacesWidget::finishAnimation() {
 
 void WorkspacesWidget::snapshotItemsForRebuild() {
   m_rebuildSnapshot.clear();
-  if (isMinimal() || m_items.empty()) {
+  if (isMinimal() || isGrid() || m_items.empty()) {
     return;
   }
 
@@ -1164,16 +1199,42 @@ void WorkspacesWidget::applyItemLayout(Item& it) {
   it.area->setParticipatesInLayout(visible);
   it.area->setOpacity(std::clamp(it.currentOpacity, 0.0F, 1.0F));
 
-  const float position = std::round(it.currentX);
-  const float itemW = m_isVertical ? m_indicatorHeight : it.currentWidth;
-  const float itemH = m_isVertical ? it.currentWidth : m_indicatorHeight;
-
-  const float crossPosition = (m_crossSize - m_indicatorHeight) * 0.5F;
-  it.area->setPosition(m_isVertical ? crossPosition : position, m_isVertical ? position : crossPosition);
+  float itemW = 0.0F;
+  float itemH = 0.0F;
+  if (isGrid()) {
+    // A square that grows from (and shrinks into) the centre of its cell.
+    const float size = std::max(0.0F, it.currentWidth);
+    const float inset = (m_gridCellSize - size) * 0.5F;
+    itemW = size;
+    itemH = size;
+    it.area->setPosition(
+        std::round(static_cast<float>(it.gridCell.column) * gridStride() + inset),
+        std::round(static_cast<float>(it.gridCell.row) * gridStride() + inset)
+    );
+    // The bar stretches hit targets across its whole thickness, which would let the last row cover
+    // the others. Each cell instead reaches halfway into the gaps around it, and the outer rows
+    // (columns on a vertical bar) out to the bar's edges, the way a single line does.
+    const float toNeighbour = inset + m_gridGap * 0.5F;
+    const float outerCross = std::max(0.0F, m_barCross);
+    auto side = [&](bool outer, bool crossAxis) { return outer ? (crossAxis ? outerCross : 0.0F) : toNeighbour; };
+    it.area->setOwnsHitTestOutset(true);
+    it.area->setHitTestOutset({
+        .left = side(it.gridCell.column == 0, m_isVertical),
+        .top = side(it.gridCell.row == 0, !m_isVertical),
+        .right = side(it.gridCell.column == m_gridColumns - 1, m_isVertical),
+        .bottom = side(it.gridCell.row == m_gridRows - 1, !m_isVertical),
+    });
+  } else {
+    const float position = std::round(it.currentX);
+    itemW = m_isVertical ? m_indicatorHeight : it.currentWidth;
+    itemH = m_isVertical ? it.currentWidth : m_indicatorHeight;
+    const float crossPosition = (m_crossSize - m_indicatorHeight) * 0.5F;
+    it.area->setPosition(m_isVertical ? crossPosition : position, m_isVertical ? position : crossPosition);
+  }
   it.area->setFrameSize(itemW, itemH);
   if (it.indicator != nullptr) {
     if (isFocusHint() && !it.workspace.active) {
-      const float dotSize = focusedPillDotSize();
+      const float dotSize = std::min(focusedPillDotSize(), std::min(itemW, itemH));
       const float dotX = (itemW - dotSize) * 0.5F;
       const float dotY = (itemH - dotSize) * 0.5F;
       it.indicator->setPosition(dotX, dotY);
@@ -1194,13 +1255,17 @@ void WorkspacesWidget::applyItemLayout(Item& it) {
     return;
   }
 
-  const bool showText = it.showLabel
+  bool showText = it.showLabel
       && it.text != nullptr
       && !it.label.empty()
       && it.currentWidth + 0.5F >= it.inactiveWidth
       && (!isFocusHint() || it.workspace.active);
   const bool showIcon =
       showsActiveIcon() && it.workspace.active && it.showIcon && it.icon != nullptr && it.icon->hasImage();
+  // A grid cell holds the icon or a label that fits in it, never both.
+  if (isGrid() && showText && (showIcon || it.text->width() > itemW + 0.5F || it.text->height() > itemH + 2.0F)) {
+    showText = false;
+  }
   if (it.text != nullptr) {
     it.text->setVisible(showText);
   }
@@ -1211,10 +1276,10 @@ void WorkspacesWidget::applyItemLayout(Item& it) {
     return;
   }
 
-  const float iconSize = focusedPillIconSize();
+  const float iconSize = isGrid() ? std::min(focusedPillIconSize(), itemH) : focusedPillIconSize();
   const float iconGap = Style::spaceXs * m_contentScale;
 
-  if (m_isVertical) {
+  if (m_isVertical && !isGrid()) {
     const float textHeight = showText ? it.text->height() : 0.0F;
     const float contentWidth = std::max(showText ? it.text->width() : 0.0F, showIcon ? iconSize : 0.0F);
     const float contentHeight = textHeight + (showText && showIcon ? iconGap : 0.0F) + (showIcon ? iconSize : 0.0F);
@@ -1286,6 +1351,16 @@ void WorkspacesWidget::updateHoverOverlay() {
   const float indicatorW = m_isVertical ? m_indicatorHeight : w;
   const float indicatorH = m_isVertical ? w : m_indicatorHeight;
 
+  if (isGrid()) {
+    const float inset = (m_gridCellSize - w) * 0.5F;
+    m_hoverOverlay->setRadius(workspacePillRadius(w, w));
+    m_hoverOverlay->setPosition(
+        std::round(static_cast<float>(hoveredItem.gridCell.column) * gridStride() + inset),
+        std::round(static_cast<float>(hoveredItem.gridCell.row) * gridStride() + inset)
+    );
+    m_hoverOverlay->setFrameSize(w, w);
+    return;
+  }
   m_hoverOverlay->setRadius(workspacePillRadius(indicatorW, indicatorH));
   const float crossPosition = (m_crossSize - m_indicatorHeight) * 0.5F;
   if (m_isVertical) {
@@ -1303,6 +1378,119 @@ float WorkspacesWidget::workspacePillRadius(float width, float height) const noe
 
 float WorkspacesWidget::workspaceMainAxisMinWidth(float baseSize, bool active) const noexcept {
   return baseSize * (active ? m_activePillSize : m_inactivePillSize);
+}
+
+std::optional<WorkspacesWidget::GridCell> WorkspacesWidget::reportedGridCell(const Workspace& workspace) {
+  // Wayfire's own ext-workspace plugin names workspaces "<output>:workspace-<column>-<row>" and sends
+  // (column, row) coordinates; the name says which is which, so it comes first.
+  constexpr std::string_view kMarker = ":workspace-";
+  for (const std::string_view name : {std::string_view(workspace.name), std::string_view(workspace.id)}) {
+    const auto marker = name.rfind(kMarker);
+    if (marker == std::string_view::npos) {
+      continue;
+    }
+    const char* begin = name.data() + marker + kMarker.size();
+    const char* end = name.data() + name.size();
+    GridCell cell;
+    auto [afterColumn, columnError] = std::from_chars(begin, end, cell.column);
+    if (columnError != std::errc{} || afterColumn == end || *afterColumn != '-') {
+      continue;
+    }
+    auto [afterRow, rowError] = std::from_chars(afterColumn + 1, end, cell.row);
+    if (rowError == std::errc{} && afterRow == end && cell.column >= 0 && cell.row >= 0) {
+      return cell;
+    }
+  }
+  // Otherwise the first coordinate is the row. Workspaces are listed sorted by their coordinates, so
+  // this reads the grid row by row in the same order as the single line.
+  if (workspace.coordinates.size() == 2) {
+    return GridCell{
+        .column = static_cast<int>(workspace.coordinates[1]),
+        .row = static_cast<int>(workspace.coordinates[0]),
+    };
+  }
+  return std::nullopt;
+}
+
+std::vector<WorkspacesWidget::GridCell> WorkspacesWidget::gridCells(const std::vector<Workspace>& workspaces) {
+  std::vector<GridCell> cells;
+  cells.reserve(workspaces.size());
+  bool reported = !workspaces.empty();
+  for (const auto& workspace : workspaces) {
+    const auto cell = reportedGridCell(workspace);
+    if (!cell.has_value() || std::ranges::find(cells, *cell) != cells.end()) {
+      reported = false;
+      break;
+    }
+    cells.push_back(*cell);
+  }
+
+  if (reported) {
+    // Start the grid at the first occupied row and column.
+    const int minColumn = std::ranges::min(cells, {}, &GridCell::column).column;
+    const int minRow = std::ranges::min(cells, {}, &GridCell::row).row;
+    const int columns = std::ranges::max(cells, {}, &GridCell::column).column - minColumn + 1;
+    const int rows = std::ranges::max(cells, {}, &GridCell::row).row - minRow + 1;
+    const auto area = static_cast<std::size_t>(columns) * static_cast<std::size_t>(rows);
+    if (area <= workspaces.size() * kMaxGridSparseness) {
+      for (auto& cell : cells) {
+        cell.column -= minColumn;
+        cell.row -= minRow;
+      }
+      return cells;
+    }
+  }
+
+  cells.clear();
+  const int columns = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(workspaces.size())))));
+  for (std::size_t i = 0; i < workspaces.size(); ++i) {
+    const int index = static_cast<int>(i);
+    cells.push_back(GridCell{.column = index % columns, .row = index / columns});
+  }
+  return cells;
+}
+
+void WorkspacesWidget::layoutGrid(float pillHeight) {
+  std::vector<Workspace> workspaces;
+  workspaces.reserve(m_items.size());
+  for (const auto& item : m_items) {
+    workspaces.push_back(item.workspace);
+  }
+  const auto cells = gridCells(workspaces);
+
+  m_gridColumns = 0;
+  m_gridRows = 0;
+  for (std::size_t i = 0; i < m_items.size(); ++i) {
+    m_items[i].gridCell = cells[i];
+    m_gridColumns = std::max(m_gridColumns, cells[i].column + 1);
+    m_gridRows = std::max(m_gridRows, cells[i].row + 1);
+  }
+
+  // Cells are as large as a pill is tall, but small enough that the rows (the columns on a vertical
+  // bar) fit across the bar's capsules.
+  m_gridGap = std::max(1.0F, std::round(kWorkspaceGridGap * m_contentScale));
+  float cellSize = pillHeight;
+  const int acrossBar = m_isVertical ? m_gridColumns : m_gridRows;
+  if (m_capsuleCross > 0.0F && acrossBar > 0) {
+    const float fit = (m_capsuleCross - m_gridGap * static_cast<float>(acrossBar - 1)) / static_cast<float>(acrossBar);
+    cellSize = std::min(cellSize, std::floor(fit));
+  }
+  m_gridCellSize = std::max(1.0F, cellSize);
+
+  for (auto& item : m_items) {
+    if (!isWorkspaceHidden(item.workspace)) {
+      item.inactiveWidth = m_gridCellSize;
+      item.activeWidth = m_gridCellSize;
+    }
+  }
+}
+
+float WorkspacesWidget::gridExtentWidth() const noexcept {
+  return m_gridColumns > 0 ? static_cast<float>(m_gridColumns) * gridStride() - m_gridGap : 0.0F;
+}
+
+float WorkspacesWidget::gridExtentHeight() const noexcept {
+  return m_gridRows > 0 ? static_cast<float>(m_gridRows) * gridStride() - m_gridGap : 0.0F;
 }
 
 WorkspacesWidget::~WorkspacesWidget() {

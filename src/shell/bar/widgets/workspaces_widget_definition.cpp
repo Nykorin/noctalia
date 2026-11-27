@@ -24,6 +24,22 @@ namespace {
     return visibility;
   }
 
+  // Pill widths and separators only exist on a single line.
+  settings::WidgetSettingVisibility lineOnly() {
+    settings::WidgetSettingVisibility visibility;
+    visibility.all = {{"grid", {"false"}}};
+    return visibility;
+  }
+
+  settings::WidgetSettingVisibility regularStyleLineOnly() {
+    settings::WidgetSettingVisibility visibility;
+    visibility.all = {
+        {"style", {"regular"}},
+        {"grid", {"false"}},
+    };
+    return visibility;
+  }
+
   settings::WidgetSettingVisibility focusHintStyleOnly() {
     settings::WidgetSettingVisibility visibility;
     visibility.all = {{"style", {"focus_hint"}}};
@@ -66,11 +82,20 @@ const noctalia::bar::WidgetDefinition<WorkspacesWidget::Options>& workspacesWidg
                           .group = "workspaces.list",
                       },
               }),
+              field<&Options::grid>({
+                  .key = "grid",
+                  .presentation =
+                      settings::WidgetSettingPresentation{
+                          .descriptionKey = "settings.widgets.settings.grid.workspaces-description",
+                          .group = "workspaces.list",
+                      },
+              }),
               field<&Options::separator>({
                   .key = "separator",
                   .presentation =
                       settings::WidgetSettingPresentation{
                           .group = "workspaces.list",
+                          .visibleWhen = lineOnly(),
                       },
               }),
               field<&Options::labelSource>({
@@ -173,7 +198,7 @@ const noctalia::bar::WidgetDefinition<WorkspacesWidget::Options>& workspacesWidg
                       settings::WidgetSettingPresentation{
                           .descriptionKey = "settings.widgets.settings.active-pill-size.workspaces-description",
                           .group = "workspaces.pills",
-                          .visibleWhen = regularStyleOnly(),
+                          .visibleWhen = regularStyleLineOnly(),
                       },
               }),
               field<&Options::inactivePillSize>({
@@ -185,7 +210,7 @@ const noctalia::bar::WidgetDefinition<WorkspacesWidget::Options>& workspacesWidg
                       settings::WidgetSettingPresentation{
                           .descriptionKey = "settings.widgets.settings.inactive-pill-size.workspaces-description",
                           .group = "workspaces.pills",
-                          .visibleWhen = regularStyleOnly(),
+                          .visibleWhen = regularStyleLineOnly(),
                       },
               }),
               field<&Options::focusedOutputOnly>({
