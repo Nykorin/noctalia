@@ -55,6 +55,16 @@ public:
     float activePillSize = 2.2F;
     float inactivePillSize = 1.0F;
     bool focusedOutputOnly = false;
+    // Lay the workspaces out as a 2D grid (the compositor's rows and columns when it reports them)
+    // instead of a single line.
+    bool grid = false;
+  };
+
+  // (column, row) of a workspace in grid mode.
+  struct GridCell {
+    int column = 0;
+    int row = 0;
+    bool operator==(const GridCell&) const = default;
   };
 
   WorkspacesWidget(CompositorPlatform& platform, ConfigService& config, wl_output* output, Options options);
@@ -62,6 +72,8 @@ public:
 
   void create() override;
   bool wantsBarHoverHighlight() const noexcept override { return false; }
+  // Cross-axis size of the bar's capsules; grid mode fits its rows (or columns on a vertical bar) in it.
+  void setCapsuleCross(float cross) noexcept;
 
 private:
   friend class WorkspacesWidgetTestAccess;
@@ -84,6 +96,18 @@ private:
   void scheduleRebuildFromSnapshot();
   float workspacePillRadius(float width, float height) const noexcept;
   float workspaceMainAxisMinWidth(float baseSize, bool active) const noexcept;
+
+  // Grid cell of each workspace, in order: the compositor's 2D position when every workspace has a
+  // distinct one, otherwise a near-square grid filled row by row in list order.
+  static std::vector<GridCell> gridCells(const std::vector<Workspace>& workspaces);
+  // The compositor's 2D position of one workspace, if it reports one.
+  static std::optional<GridCell> reportedGridCell(const Workspace& workspace);
+  bool isGrid() const noexcept { return m_grid; }
+  // Assigns grid cells to the items and sizes the cells to fit the bar.
+  void layoutGrid(float pillHeight);
+  float gridStride() const noexcept { return m_gridCellSize + m_gridGap; }
+  float gridExtentWidth() const noexcept;
+  float gridExtentHeight() const noexcept;
 
   static std::optional<std::size_t> numericWorkspaceId(const Workspace& workspace);
   std::string workspaceLabel(const Workspace& workspace, std::size_t displayIndex) const;
@@ -141,6 +165,7 @@ private:
     bool releaseVisualAfterAnimation = false;
     float inactiveWidth = 0.0F;
     float activeWidth = 0.0F;
+    GridCell gridCell;
     float fromWidth = 0.0F;
     float targetX = 0.0F;
     float targetWidth = 0.0F;
@@ -184,6 +209,14 @@ private:
   float m_inactivePillSize = 1.0F;
   WorkspacesStyle m_style = WorkspacesStyle::Regular;
   bool m_focusedOutputOnly = false;
+  bool m_grid = false;
+  int m_gridColumns = 0;
+  int m_gridRows = 0;
+  float m_gridCellSize = 0.0F;
+  float m_gridGap = 0.0F;
+  float m_capsuleCross = 0.0F;
+  // Thickness of the bar; the outer grid rows (columns on a vertical bar) take clicks up to its edges.
+  float m_barCross = 0.0F;
   bool m_changeColorOnHover = true;
   wl_output* m_lastFocusedOutput = nullptr;
   std::string m_cachedActiveWindowAppId;
