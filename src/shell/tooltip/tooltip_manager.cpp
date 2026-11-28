@@ -14,11 +14,14 @@
 #include "ui/style.h"
 #include "wayland/popup_surface.h"
 #include "wayland/wayland_connection.h"
+#include "wayland/wayland_seat.h"
+#include "cursor-shape-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <linux/input-event-codes.h>
 #include <string>
 
 namespace {
@@ -26,6 +29,9 @@ namespace {
   constexpr Logger kLog("tooltip");
 
   constexpr auto kShowDelay = std::chrono::milliseconds(500);
+  // How long an interactive tooltip waits for the pointer to arrive after leaving its anchor (or
+  // the tooltip itself) before it closes.
+  constexpr auto kInteractiveHoldDelay = std::chrono::milliseconds(400);
   constexpr float kMaxContentWidth = 280.0F;
   constexpr int kMaxTextLines = 3;
   constexpr float kTableMinPeerColumnWidth = 80.0F;
@@ -33,9 +39,24 @@ namespace {
   constexpr float kPadV = Style::spaceSm;
   constexpr float kTableColumnGap = Style::spaceMd;
   constexpr float kBorder = Style::borderWidth;
+  // TooltipList: inset of the rows from the border, and each row's vertical padding.
+  constexpr float kListPad = Style::spaceXs;
+  constexpr float kListItemPadV = Style::spaceXs;
   // Monospace so grid-mode value columns don't reflow on tiny per-tick content changes
   // (e.g. rising bitrate). Resolved via fontconfig — respects the user's `monospace` alias.
   constexpr std::string_view kValueFontFamily = "monospace";
+
+  std::unique_ptr<Label> makeTooltipListLabel(const TooltipListItem& item, float fontSize, float maxWidth) {
+    return ui::label({
+        .text = item.label,
+        .fontSize = fontSize,
+        .color = colorSpecFromRole(item.active ? ColorRole::Primary : ColorRole::OnSurface),
+        .maxWidth = maxWidth,
+        .maxLines = 1,
+        .ellipsize = TextEllipsize::End,
+        .opacity = item.dimmed ? 0.55F : 1.0F,
+    });
+  }
 
   std::unique_ptr<Label> makeTooltipTextLabel(std::string_view text, float fontSize, float maxWidth) {
     return ui::label({
@@ -197,11 +218,17 @@ void TooltipManager::initialize(WaylandConnection& wayland, ConfigService* confi
   m_wayland = &wayland;
   m_config = config;
   m_renderContext = renderContext;
+  m_inputDispatcher.setCursorShapeCallback([this](std::uint32_t serial, std::uint32_t shape) {
+    if (m_wayland != nullptr) {
+      m_wayland->setCursorShape(serial, shape);
+    }
+  });
 }
 
 void TooltipManager::forceDestroy() {
   m_showTimer.stop();
   m_refreshTimer.stop();
+  m_holdTimer.stop();
   m_pendingArea = nullptr;
   m_pendingContent = {};
   m_pendingLayerParent = nullptr;
@@ -254,7 +281,7 @@ void TooltipManager::onHoverChange(InputArea* area, xdg_surface* parentXdgSurfac
 
 void TooltipManager::onBarHoverChange(InputArea* area, zwlr_layer_surface_v1* parentLayerSurface, wl_output* output) {
   if (!m_suppressedBarTooltipPanels.empty()) {
-    dismissPopup();
+    dismissPopup(true);
     return;
   }
   onHoverChange(area, parentLayerSurface, output);
@@ -264,7 +291,7 @@ void TooltipManager::suppressBarTooltipsForPanel(std::string_view panelId) {
   if (panelId.empty() || !m_suppressedBarTooltipPanels.emplace(panelId).second) {
     return;
   }
-  dismissPopup();
+  dismissPopup(true);
 }
 
 void TooltipManager::restoreBarTooltipsForPanel(std::string_view panelId) {
@@ -272,6 +299,7 @@ void TooltipManager::restoreBarTooltipsForPanel(std::string_view panelId) {
 }
 
 void TooltipManager::handleHoverChange(InputArea* area) {
+  m_holdTimer.stop();
   const bool sameArea = area == m_pendingArea;
   m_pendingArea = area;
   area->setTooltipChangedCallback([this](InputArea* changedArea) { refreshFromArea(changedArea); });
@@ -427,7 +455,7 @@ void TooltipManager::showPopup() {
     m_surface->resize(scaledContentW, scaledContentH);
   }
 
-  m_surface->setInputRegion({});
+  applyInputMode();
   m_surface->setAnimationManager(&m_animations);
   m_surface->setConfigureCallback([this](std::uint32_t, std::uint32_t) { m_surface->requestLayout(); });
   m_surface->setPrepareFrameCallback([this](bool u, bool l) { prepareFrame(u, l); });
@@ -452,7 +480,100 @@ void TooltipManager::showPopup() {
   m_surface->requestUpdate();
 }
 
-void TooltipManager::dismissPopup() {
+bool TooltipManager::onPointerEvent(const PointerEvent& event) {
+  if (m_surface == nullptr || !m_interactive) {
+    return false;
+  }
+  wl_surface* const surface = m_surface->wlSurface();
+  const bool onPopup = event.surface == surface || (event.surface == nullptr && m_pointerInside);
+  if (!onPopup) {
+    return false;
+  }
+
+  const auto x = static_cast<float>(event.sx);
+  const auto y = static_cast<float>(event.sy);
+  switch (event.type) {
+  case PointerEvent::Type::Enter:
+    m_pointerInside = true;
+    m_holdTimer.stop();
+    // Caught while fading out: bring it back rather than letting it vanish under the pointer.
+    if (m_state == State::FadingOut && m_fadeAnimId != 0 && m_sceneRoot != nullptr) {
+      m_animations.cancel(m_fadeAnimId);
+      m_fadeAnimId = 0;
+      m_state = State::Showing;
+      m_sceneRoot->setOpacity(1.0F);
+      m_sceneRoot->markPaintDirty();
+      m_surface->requestRedraw();
+    }
+    m_inputDispatcher.pointerEnter(x, y, event.serial);
+    break;
+  case PointerEvent::Type::Leave:
+    m_pointerInside = false;
+    m_inputDispatcher.pointerLeave();
+    // Moving back onto the anchor stops this again through its hover change.
+    if (m_pendingArea == nullptr && m_state == State::Showing) {
+      startInteractiveHold();
+    }
+    break;
+  case PointerEvent::Type::Motion:
+    m_inputDispatcher.pointerMotion(x, y, event.serial);
+    break;
+  case PointerEvent::Type::Button:
+    m_inputDispatcher.pointerButton(x, y, event.button, event.pressed, event.serial, event.time, event.touch);
+    break;
+  case PointerEvent::Type::Axis:
+    break;
+  }
+  return true;
+}
+
+void TooltipManager::startInteractiveHold() {
+  m_holdTimer.start(kInteractiveHoldDelay, [this] {
+    if (!m_pointerInside && m_pendingArea == nullptr) {
+      dismissPopup(true);
+    }
+  });
+}
+
+void TooltipManager::applyInputMode() {
+  if (m_surface == nullptr) {
+    return;
+  }
+  m_interactive = std::holds_alternative<TooltipList>(m_pendingContent);
+  if (m_interactive) {
+    m_surface->setInputRegion({InputRect{
+        .x = 0,
+        .y = 0,
+        .width = static_cast<int>(m_surface->width()),
+        .height = static_cast<int>(m_surface->height()),
+    }});
+  } else {
+    m_surface->setInputRegion({});
+  }
+}
+
+void TooltipManager::releaseScene() {
+  // The dispatcher calls back into its hovered area when it lets go, so detach it while that
+  // area is still alive.
+  m_inputDispatcher.setSceneRoot(nullptr);
+  m_sceneRoot.reset();
+}
+
+void TooltipManager::dismissPopup(bool immediate) {
+  if (!immediate && m_interactive && m_state == State::Showing && m_surface != nullptr) {
+    // Let go of the anchor but keep the popup, so the pointer can move onto it. Its rows act on
+    // what they captured, not on the area, which may be destroyed meanwhile.
+    m_refreshTimer.stop();
+    m_reshowQueued = false;
+    m_retargetQueued = false;
+    m_showAfterDestroy = false;
+    m_pendingArea = nullptr;
+    if (!m_pointerInside) {
+      startInteractiveHold();
+    }
+    return;
+  }
+  m_holdTimer.stop();
   m_refreshTimer.stop();
   m_reshowQueued = false;
   m_retargetQueued = false;
@@ -524,10 +645,13 @@ void TooltipManager::scheduleDestroyPopup() {
 
 void TooltipManager::destroyPopup() {
   m_refreshTimer.stop();
+  m_holdTimer.stop();
   m_animations.cancelAll();
   m_fadeAnimId = 0;
   m_paletteConn = {};
-  m_sceneRoot.reset();
+  releaseScene();
+  m_interactive = false;
+  m_pointerInside = false;
   if (m_surface != nullptr) {
     m_surface->setDismissedCallback(nullptr);
     m_surface->setSceneRoot(nullptr);
@@ -585,7 +709,7 @@ void TooltipManager::refreshPopupContent() {
     // The area is still hovered but its provider has nothing to show right now; keep tracking
     // it so a later refreshFromArea() can bring the tooltip back.
     InputArea* area = m_pendingArea;
-    dismissPopup();
+    dismissPopup(true);
     m_pendingArea = area;
     return;
   }
@@ -599,9 +723,10 @@ void TooltipManager::refreshPopupContent() {
   // The rebuilt scene is published with the matching buffer on the next redraw.
   m_surface->resize(contentW, contentH, false);
   m_surface->repositionAnchor(anchorConfig, false);
+  applyInputMode();
 
   m_renderContext->makeCurrent(m_surface->renderTarget());
-  m_sceneRoot.reset();
+  releaseScene();
   {
     UiPhaseScope layoutPhase(UiPhase::Layout);
     buildScene(m_pendingContent, static_cast<float>(contentW), static_cast<float>(contentH), 1.0F);
@@ -675,6 +800,25 @@ TooltipManager::Size TooltipManager::measureContent(Renderer& renderer, const To
     return {std::max(w, 1U), std::max(h, 1U)};
   }
 
+  if (const auto* list = std::get_if<TooltipList>(&content)) {
+    if (list->items.empty()) {
+      return {};
+    }
+    const float listPad = kListPad * scale;
+    const float itemPadV = kListItemPadV * scale;
+    float labelW = 0.0F;
+    float contentH = 0.0F;
+    for (const auto& item : list->items) {
+      auto label = makeTooltipListLabel(item, fontSize, maxContentWidth);
+      label->measure(renderer);
+      labelW = std::max(labelW, label->width());
+      contentH += label->height() + itemPadV * 2.0F;
+    }
+    auto w = static_cast<std::uint32_t>(std::ceil(labelW + (padH + listPad + kBorder) * 2.0F));
+    auto h = static_cast<std::uint32_t>(std::ceil(contentH + (listPad + kBorder) * 2.0F));
+    return {std::max(w, 1U), std::max(h, 1U)};
+  }
+
   return {};
 }
 
@@ -685,6 +829,7 @@ void TooltipManager::buildScene(const TooltipContent& content, float w, float h,
   }
   Renderer& renderer = m_surface->renderTarget().renderer();
 
+  releaseScene();
   m_sceneRoot = ui::node({});
   m_sceneRoot->setSize(w, h);
   m_sceneRoot->setOpacity(opacity);
@@ -714,6 +859,76 @@ void TooltipManager::buildScene(const TooltipContent& content, float w, float h,
     label->measure(renderer);
     label->setPosition(padH + kBorder, padV + kBorder);
     m_sceneRoot->addChild(std::move(label));
+    return;
+  }
+
+  if (const auto* list = std::get_if<TooltipList>(&content)) {
+    const float listPad = kListPad * scale;
+    const float itemPadV = kListItemPadV * scale;
+    const float rowX = listPad + kBorder;
+    const float rowW = std::max(1.0F, w - rowX * 2.0F);
+    float rowY = listPad + kBorder;
+    for (const auto& item : list->items) {
+      auto label = makeTooltipListLabel(item, fontSize, maxContentWidth);
+      label->measure(renderer);
+      const float rowH = label->height() + itemPadV * 2.0F;
+      label->setPosition(padH, itemPadV);
+
+      auto highlight = ui::box({
+          .fill = colorSpecFromRole(ColorRole::OnSurface, 0.1F),
+          .styleRadius = Style::radiusSm,
+          .styleRadiusScale = 1.0F,
+          .width = rowW,
+          .height = rowH,
+          .visible = false,
+      });
+      highlight->setHitTestVisible(false);
+      Box* highlightPtr = highlight.get();
+
+      auto row = ui::inputArea({
+          .acceptedButtons = InputArea::buttonMask({BTN_LEFT, BTN_MIDDLE}),
+          .cursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+          .x = rowX,
+          .y = rowY,
+          .frameWidth = rowW,
+          .frameHeight = rowH,
+          .onEnter =
+              [this, highlightPtr](const InputArea::PointerData&) {
+                highlightPtr->setVisible(true);
+                if (m_surface != nullptr) {
+                  m_surface->requestRedraw();
+                }
+              },
+          .onLeave =
+              [this, highlightPtr] {
+                highlightPtr->setVisible(false);
+                if (m_surface != nullptr) {
+                  m_surface->requestRedraw();
+                }
+              },
+          .onClick =
+              [this, onClick = item.onClick](const InputArea::PointerData& data) {
+                // Still inside this row's click dispatch: run the action and tear the popup down
+                // once it has returned.
+                const std::uint32_t button = data.button;
+                DeferredCall::callLater([this, onClick, button] {
+                  if (onClick) {
+                    onClick(button);
+                  }
+                  dismissPopup(true);
+                });
+              },
+      });
+      row->addChild(std::move(highlight));
+      row->addChild(std::move(label));
+      m_sceneRoot->addChild(std::move(row));
+      rowY += rowH;
+    }
+    m_sceneRoot->setHitTestVisible(true);
+    m_inputDispatcher.setSceneRoot(m_sceneRoot.get());
+    if (m_pointerInside) {
+      m_inputDispatcher.syncPointerHover();
+    }
     return;
   }
 

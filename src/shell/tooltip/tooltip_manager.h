@@ -2,6 +2,7 @@
 
 #include "core/timer_manager.h"
 #include "render/animation/animation_manager.h"
+#include "render/scene/input_dispatcher.h"
 #include "render/scene/tooltip_content.h"
 #include "ui/signal.h"
 
@@ -17,6 +18,7 @@ class RenderContext;
 class Renderer;
 class ConfigService;
 class WaylandConnection;
+struct PointerEvent;
 struct wl_output;
 struct xdg_surface;
 struct zwlr_layer_surface_v1;
@@ -35,6 +37,8 @@ public:
   void onHoverChange(InputArea* area, xdg_surface* parentXdgSurface, wl_output* output);
   void onBarHoverChange(InputArea* area, zwlr_layer_surface_v1* parentLayerSurface, wl_output* output);
   void syncAnchor(InputArea* area);
+  // Pointer input for an interactive (TooltipList) tooltip; true when the event was on its surface.
+  bool onPointerEvent(const PointerEvent& event);
 
   void suppressBarTooltipsForPanel(std::string_view panelId);
   void restoreBarTooltipsForPanel(std::string_view panelId);
@@ -53,7 +57,12 @@ private:
   void handleHoverChange(InputArea* area);
   void scheduleRetargetPopup();
   void scheduleReshow();
-  void dismissPopup();
+  // Hover moved off the anchor area. An interactive tooltip stays up for a short grace period so
+  // the pointer can travel onto it; `immediate` closes it now regardless.
+  void dismissPopup(bool immediate = false);
+  void startInteractiveHold();
+  void applyInputMode();
+  void releaseScene();
   void scheduleDestroyPopup();
   void destroyPopup();
   bool canRetargetPopup() const;
@@ -77,6 +86,7 @@ private:
   bool m_showAfterDestroy = false;
   Timer m_showTimer;
   Timer m_refreshTimer;
+  Timer m_holdTimer;
 
   std::unordered_set<std::string> m_suppressedBarTooltipPanels;
 
@@ -94,6 +104,10 @@ private:
   AnimationManager m_animations;
   std::unique_ptr<Node> m_sceneRoot;
   AnimationManager::Id m_fadeAnimId = 0;
+  // The shown scene is a TooltipList: the surface takes pointer input and outlives the hover.
+  bool m_interactive = false;
+  bool m_pointerInside = false;
+  InputDispatcher m_inputDispatcher;
 
   Signal<>::ScopedConnection m_paletteConn;
 };

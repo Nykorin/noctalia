@@ -2,6 +2,7 @@
 
 #include "compositors/compositor_platform.h"
 #include "core/timer_manager.h"
+#include "render/scene/tooltip_content.h"
 #include "shell/bar/widget.h"
 #include "system/desktop_entry.h"
 #include "system/icon_resolver.h"
@@ -61,6 +62,7 @@ struct TaskbarWidgetOptions {
   bool focusedOutputOnly = false;
   bool minimal = false;
   bool groupSingleIconPerApp = false;
+  bool windowListTooltip = false;
   bool showActiveIndicator = true;
   ColorSpec activeIndicatorColor = colorSpecFromRole(ColorRole::Primary);
   float activeOpacity = 1.0F;
@@ -240,6 +242,8 @@ private:
   static std::string taskTooltip(const TaskModel& task, std::size_t minimizedCount, std::size_t windowCount);
   void activateTaskModel(const TaskModel& task, bool primaryClick = false);
   void closeTaskModel(const TaskModel& task);
+  // window_list_tooltip: the tile's windows as clickable rows (focus on click, close on middle-click).
+  TooltipContent windowListTooltip(const TaskModel& task, const std::vector<TaskRef>& candidates);
   void applyPinnedMerge(std::vector<TaskModel>& tasks);
   static void dropUnpinnedTasks(std::vector<TaskModel>& tasks, bool showRunning);
   void activateOrLaunchPinned(const TaskModel& task, bool primaryClick = true);

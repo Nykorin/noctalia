@@ -211,6 +211,19 @@ const noctalia::bar::WidgetDefinition<TaskbarWidgetOptions>& taskbarWidgetDefini
                               ),
                           }
                       ),
+                      field<&Options::windowListTooltip>(
+                          {
+                              .key = "window_list_tooltip",
+                              .presentation = presentation(
+                                  "taskbar.grouping",
+                                  all({
+                                      {"group_by_workspace", {"true"}},
+                                      {"workspace_group_content", {"icons"}},
+                                  }),
+                                  true
+                              ),
+                          }
+                      ),
                       field<&Options::workspaceGroupCapsule>({
                           .key = "workspace_group_capsule",
                           .presentation = presentation(
