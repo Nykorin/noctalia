@@ -361,6 +361,54 @@ void TaskbarWidget::closeTaskModel(const TaskModel& task) {
   }
 }
 
+TooltipContent TaskbarWidget::windowListTooltip(const TaskModel& task, const std::vector<TaskRef>& candidates) {
+  std::vector<const TaskModel*> members;
+  if (candidates.empty()) {
+    members.push_back(&task);
+  } else {
+    for (const TaskRef candidate : candidates) {
+      if (const TaskModel* member = resolveTask(m_tasks, candidate, m_taskGeneration); member != nullptr) {
+        members.push_back(member);
+      }
+    }
+  }
+
+  TooltipList list;
+  for (const TaskModel* member : members) {
+    if (!member->running || member->handleKey == 0) {
+      continue;
+    }
+    list.items.push_back({
+        .label = displayTitle(*member),
+        .active = member->active,
+        .dimmed = member->minimizedCount > 0,
+        // The list can outlive this model (a title change rebuilds it while the pointer is on the
+        // list), so the row finds its window again by handle when clicked.
+        .onClick =
+            [this, alive = std::weak_ptr<void>(m_aliveGuard), handleKey = member->handleKey](std::uint32_t button) {
+              if (alive.expired()) {
+                return;
+              }
+              const auto it = std::ranges::find_if(m_tasks, [handleKey](const TaskModel& t) {
+                return t.running && t.handleKey == handleKey;
+              });
+              if (it == m_tasks.end()) {
+                return;
+              }
+              if (button == BTN_MIDDLE) {
+                closeTaskModel(*it);
+              } else {
+                activateTaskModel(*it);
+              }
+            },
+    });
+  }
+  if (list.items.empty()) {
+    return TooltipContent{std::monostate{}};
+  }
+  return TooltipContent{std::move(list)};
+}
+
 const std::vector<std::string>& TaskbarWidget::pinnedConfigIds() const noexcept { return m_configOptions.pinned; }
 
 bool TaskbarWidget::reorderEnabled() const {
@@ -1349,6 +1397,9 @@ void TaskbarWidget::buildTaskButtons(Renderer& renderer) {
       const TaskModel* current = resolveTask(m_tasks, taskRef, m_taskGeneration);
       if (current == nullptr) {
         return TooltipContent{std::monostate{}};
+      }
+      if (m_groupByWorkspace && m_configOptions.windowListTooltip) {
+        return windowListTooltip(*current, tooltipCandidates);
       }
       std::size_t minimized = current->minimizedCount;
       if (!tooltipCandidates.empty()) {

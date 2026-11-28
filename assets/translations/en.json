@@ -5277,6 +5277,10 @@
           "description": "Widget width in pixels",
           "label": "Width"
         },
+        "window-list-tooltip": {
+          "description": "When grouping by workspace with icons, hovering an icon lists its windows; move the pointer onto the list and click a window to focus it, or middle-click to close it",
+          "label": "Clickable Window List"
+        },
         "window-title-max-width": {
           "description": "Maximum width in pixels for window titles",
           "label": "Window Title Max Width"
