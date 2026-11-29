@@ -444,6 +444,9 @@ void Application::initInputDispatch() {
       }
       // Enter/Leave/Motion fall through so other surfaces' hover state stays in sync.
     }
+    if (TooltipManager::instance().onPointerEvent(event)) {
+      return;
+    }
     if (m_colorPickerDialogPopup.onPointerEvent(event)) {
       return;
     }
