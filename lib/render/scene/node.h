@@ -130,6 +130,10 @@ public:
   void setPaintContained(bool paintContained);
   void setHitTestVisible(bool hitTestVisible);
   void setHitTestOutset(const HitTestOutset& outset);
+  // Marks the hit-test outset as set by the node's owner, so containers that stretch their
+  // children's hit targets (the bar's cross axis) leave it alone.
+  void setOwnsHitTestOutset(bool owns) noexcept { m_ownsHitTestOutset = owns; }
+  bool ownsHitTestOutset() const noexcept { return m_ownsHitTestOutset; }
   void setZIndex(std::int32_t zIndex);
   void setExcludeSubtreeFromTabOrder(bool exclude) noexcept;
   bool excludeSubtreeFromTabOrder() const noexcept { return m_excludeSubtreeFromTabOrder; }
@@ -213,6 +217,7 @@ private:
   bool m_excludeSubtreeFromTabOrder = false;
   bool m_hitTestVisible = true;
   HitTestOutset m_hitTestOutset{};
+  bool m_ownsHitTestOutset = false;
   bool m_sizeAssignedByLayout = false;
   bool m_arranging = false;
   std::uint64_t m_gpuResourceGeneration = 0;

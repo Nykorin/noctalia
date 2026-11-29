@@ -20,6 +20,7 @@
 #include "shell/bar/widgets/plugin_widget.h"
 #include "shell/bar/widgets/taskbar_widget.h"
 #include "shell/bar/widgets/tray_widget.h"
+#include "shell/bar/widgets/workspaces_widget.h"
 #include "shell/panel/panel_manager.h"
 #include "shell/smart_auto_hide.h"
 #include "shell/tooltip/tooltip_manager.h"
@@ -150,7 +151,7 @@ namespace {
       return;
     }
 
-    if (dynamic_cast<InputArea*>(node) != nullptr || node->clipChildren()) {
+    if ((dynamic_cast<InputArea*>(node) != nullptr || node->clipChildren()) && !node->ownsHitTestOutset()) {
       node->setHitTestOutset(crossAxisOutsetToSlot(node, slot, isVertical));
     }
 
@@ -963,6 +964,9 @@ namespace {
       for (auto& widget : widgets) {
         if (auto* tray = dynamic_cast<TrayWidget*>(widget.get())) {
           tray->setCapsuleCross(capsuleCross);
+        }
+        if (auto* workspaces = dynamic_cast<WorkspacesWidget*>(widget.get())) {
+          workspaces->setCapsuleCross(capsuleCross);
         }
         if (widget->root() != nullptr) {
           widget->layout(renderer, barAreaW, barAreaH);

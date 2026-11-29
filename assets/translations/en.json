@@ -4824,6 +4824,11 @@
           "label": "Glyph Position",
           "sysmon-description": "Place the glyph or custom image and custom label relative to the value or visualization"
         },
+        "grid": {
+          "description": "Arrange items in rows and columns instead of a single line",
+          "label": "Grid",
+          "workspaces-description": "Arrange workspaces in rows and columns, as the compositor lays them out, instead of a single line"
+        },
         "group-by-workspace": {
           "description": "Group taskbar icons into workspace capsules when compositor data is available",
           "label": "Group by Workspace"
