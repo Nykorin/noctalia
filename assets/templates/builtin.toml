@@ -100,6 +100,11 @@ name = "Umbriel"
 category = "compositor"
 documentation_url = "https://docs.noctalia.dev/noctalia/templates/official/umbriel/"
 
+[catalog.wayfire]
+name = "Wayfire (pixdecor)"
+category = "compositor"
+documentation_url = "https://github.com/soreau/pixdecor"
+
 [catalog.wezterm]
 name = "Wezterm"
 category = "terminal"
@@ -226,6 +231,12 @@ input_path = "./umbriel/umbriel.toml"
 output_path = "$XDG_CONFIG_HOME/umbriel/noctalia.toml"
 post_hook = "bash '{{ config_dir }}/umbriel/apply.sh'"
 undo_hook = "bash '{{ config_dir }}/umbriel/undo.sh'"
+
+[templates.wayfire]
+input_path = "./wayfire/pixdecor.ini"
+output_path = "$XDG_CONFIG_HOME/wayfire/noctalia-pixdecor.ini"
+post_hook = "bash '{{ config_dir }}/wayfire/apply.sh'"
+undo_hook = "bash '{{ config_dir }}/wayfire/undo.sh'"
 
 [templates.wezterm]
 input_path = "./wezterm/wezterm.toml"
